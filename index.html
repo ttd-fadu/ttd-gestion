@@ -56,11 +56,10 @@ async function docenteRegistro() {
   var apellido = (document.getElementById('regApellido')?.value||'').trim();
   var email = (document.getElementById('regEmail')?.value||'').trim();
   var pass = document.getElementById('regPass')?.value||'';
-  var codigo = (document.getElementById('regCodigo')?.value||'').trim();
   var errEl = document.getElementById('loginError');
   var btn = document.getElementById('regBtn');
   errEl.style.display = 'none';
-  if (!nombre||!apellido||!email||!pass||!codigo) {
+  if (!nombre||!apellido||!email||!pass) {
     errEl.textContent = 'Completá todos los campos';
     errEl.style.display = 'block'; return;
   }
@@ -68,21 +67,38 @@ async function docenteRegistro() {
     errEl.textContent = 'Sin conexión a Firebase';
     errEl.style.display = 'block'; return;
   }
-  btn.textContent = 'Registrando...'; btn.disabled = true;
   var yearVal = (document.getElementById('regYear')?.value||'').trim();
   if (!yearVal) { errEl.textContent = 'Seleccioná tu rol o año'; errEl.style.display='block'; return; }
+  btn.textContent = 'Registrando...'; btn.disabled = true;
   var years = yearVal === 'titular' ? [1,2,3,4,5] : [parseInt(yearVal)];
   var rol = 'pendiente';   // todo registro queda pendiente hasta que un administrador lo apruebe
-  var err = await window.fbRegister(email, pass, nombre, apellido, codigo, years, rol);
+  var err = await window.fbRegister(email, pass, nombre, apellido, years, rol);
   btn.textContent = 'Registrarme'; btn.disabled = false;
   if (err) {
     errEl.textContent = err; errEl.style.display = 'block';
   } else {
     errEl.style.color = 'var(--presente)';
-    errEl.textContent = 'Registro exitoso. El administrador debe aprobar tu acceso.';
+    errEl.textContent = 'Registro exitoso. Cuando un administrador apruebe tu acceso vas a poder ingresar.';
     errEl.style.display = 'block';
     setTimeout(function(){ loginSetMode('docente'); errEl.style.color=''; }, 3000);
   }
+}
+
+async function olvideContrasena() {
+  var email = (document.getElementById('loginEmail')?.value || '').trim();
+  var errEl = document.getElementById('loginError');
+  errEl.style.color = ''; errEl.style.display = 'block';
+  if (!email) { errEl.textContent = 'Escribí tu email arriba y volvé a tocar "¿Olvidaste tu contraseña?"'; return; }
+  if (!window.auth) { errEl.textContent = 'Sin conexión a internet'; return; }
+  try {
+    await window.auth.sendPasswordResetEmail(email);
+  } catch (e) {
+    if (e && e.code === 'auth/network-request-failed') { errEl.textContent = 'Sin conexión a internet'; return; }
+    if (e && e.code === 'auth/invalid-email') { errEl.textContent = 'El email no es válido'; return; }
+    // otros errores (p. ej. usuario inexistente): no se revela si la cuenta existe
+  }
+  errEl.style.color = 'var(--presente)';
+  errEl.textContent = 'Si ese email está registrado, te enviamos un link para crear una contraseña nueva. Revisá también el correo no deseado.';
 }
 
 async function docenteLogin() {
@@ -1613,9 +1629,7 @@ select.input-field { cursor: pointer; }
     };
 
     // Register new docente with secret code
-    window.fbRegister = async function(email, pass, nombre, apellido, codigo, years, rol) {
-      const expectedCodigo = (state && state.codigoRegistro) || 'TTD2026';
-      if (codigo !== expectedCodigo) return 'Código de registro incorrecto';
+    window.fbRegister = async function(email, pass, nombre, apellido, years, rol) {
       try {
         const cred = await auth.createUserWithEmailAndPassword(email, pass);
         const uid = cred.user.uid;
@@ -1770,9 +1784,9 @@ select.input-field { cursor: pointer; }
         style="width:100%;padding:13px;background:var(--text);color:var(--bg);border:none;border-radius:var(--radius-sm);font-family:'Bebas Neue','Arial Black',sans-serif;font-size:18px;letter-spacing:1.5px;cursor:pointer">
         Ingresar
       </button>
-      <div style="font-family:'DM Mono','Courier New',monospace;font-size:10px;color:var(--text3);text-align:center;margin-top:4px">
-        Sin conexión: contactá al admin
-      </div>
+      <button onclick="olvideContrasena()" style="background:none;border:none;font-family:'DM Mono','Courier New',monospace;font-size:12px;color:var(--text2);cursor:pointer;text-align:center;margin-top:2px;text-decoration:underline">
+        ¿Olvidaste tu contraseña?
+      </button>
       <button onclick="loginSetMode('registro')" style="background:none;border:none;font-family:'DM Mono','Courier New',monospace;font-size:11px;color:var(--ttd);cursor:pointer;text-align:center;margin-top:8px;text-decoration:underline">
         Registrarme como docente
       </button>
@@ -1798,7 +1812,6 @@ select.input-field { cursor: pointer; }
         <option value="4">4° Año</option>
         <option value="5">5° Año</option>
       </select>
-      <input id="regCodigo" placeholder="Código de registro" style="width:100%;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;font-size:15px;color:var(--text);font-family:'Manrope',-apple-system,sans-serif;box-sizing:border-box"/>
       <button id="regBtn" onclick="docenteRegistro()" style="width:100%;padding:13px;background:var(--ttd);color:#fff;border:none;border-radius:var(--radius-sm);font-family:'Bebas Neue','Arial Black',sans-serif;font-size:18px;letter-spacing:1.5px;cursor:pointer">Registrarme</button>
       <button onclick="loginSetMode('docente')" style="background:none;border:none;font-family:'DM Mono','Courier New',monospace;font-size:11px;color:var(--text3);cursor:pointer;text-align:center">Volver al login</button>
     </div>
@@ -1955,7 +1968,6 @@ const DEFAULT_STATE = {
   papelera: [],
   transversal: { grupos: [], asistencias: {} },
   catedraEventos: [],
-  codigoRegistro: 'TTD2026',
   userProfiles: {},
   years: [
     { id:1, label:'1° Año', comisiones:[], programa:[], trabajos: JSON.parse(JSON.stringify(DEFAULT_TRABAJOS)), pool:[], eventos:[] },
@@ -1974,7 +1986,6 @@ if (_saved && _saved.version === 4) {
   _saved.version = 5;
   if (!_saved.catedraEventos) _saved.catedraEventos = [];
   if (!_saved.userProfiles) _saved.userProfiles = {};
-  if (!_saved.codigoRegistro) _saved.codigoRegistro = 'TTD2026';
   (_saved.years||[]).forEach(function(y) {
     if (!y.pool) y.pool = [];
     if (!y.eventos) y.eventos = [];
@@ -2156,7 +2167,6 @@ function ttdNormalize() {
   delete state.pin;                 // PIN de acceso viejo, ya no se usa
   if (!state.catedraEventos) state.catedraEventos = [];
   if (!state.userProfiles) state.userProfiles = {};
-  if (!state.codigoRegistro) state.codigoRegistro = 'TTD2026';
   if (!state.papelera) state.papelera = [];
   if (!state.transversal) state.transversal = { grupos: [], asistencias: {} };
   if (!state.totalClases) state.totalClases = 32;
