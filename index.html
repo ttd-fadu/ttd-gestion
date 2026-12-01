@@ -269,18 +269,11 @@ function unlockApp() {
   if (!window._userProfile) {
     window._userProfile = {rol: 'admin', years: [1,2,3,4,5], nombre: 'Admin', apellido: 'Local'};
   }
-  // Update sync dot based on connection status
+  // Update sync dot based on real connection status
   setTimeout(function() {
-    var dot = document.getElementById('syncDot');
-    if (!dot) return;
-    if (window._fbUser) {
-      dot.style.background = '#4caf50';
-      dot.title = 'Sincronizado con Firebase';
-    } else {
-      dot.style.background = '#999';
-      dot.title = 'Sin conexión — guardado local';
-    }
-  }, 500);
+    if (window._fbUser && window.fbSyncStatus) window.fbSyncStatus();
+    else if (window.ttdSyncStatus) window.ttdSyncStatus('local', 'Sin conexión — guardado local');
+  }, 300);
   var ls2 = document.getElementById('loginScreen');
   if (ls2) ls2.style.display = 'none';
   var loading = document.getElementById('loadingScreen');
@@ -1146,44 +1139,309 @@ select.input-field { cursor: pointer; }
     window._fbReady = true;
     console.log('[TTD] Firebase inicializado OK');
 
-    // Pre-load state for alumno PIN login (no auth required for reading state)
+    // ══════════════════════════════════════════════════════════
+    // MOTOR DE SINCRONIZACIÓN v2
+    //  - El estado se guarda en documentos chicos: meta, y_<año>, c_<año>_<comisión>
+    //  - Cada guardado envía solo lo que cambió (merge), nunca pisa el documento entero
+    //  - Fusión de 3 vías al recibir datos remotos: no se pierden cambios locales ni remotos
+    //  - Persistencia offline de Firestore: los cambios se encolan y se envían al reconectar
+    //  - El indicador de sincronización refleja la confirmación REAL del servidor
+    // ══════════════════════════════════════════════════════════
+    var COL = 'ttd';
+    var LS_ACK = 'ttd_ack_v2';
+    var FV = firebase.firestore.FieldValue;
+
+    function isObj(x) { return x !== null && typeof x === 'object' && !Array.isArray(x); }
+    function clone(x) { return x === undefined ? undefined : JSON.parse(JSON.stringify(x)); }
+    function canon(x) {
+      if (x === undefined) return 'u';
+      if (Array.isArray(x)) return '[' + x.map(canon).join(',') + ']';
+      if (isObj(x)) return '{' + Object.keys(x).sort().map(function(k){ return JSON.stringify(k) + ':' + canon(x[k]); }).join(',') + '}';
+      return JSON.stringify(x);
+    }
+    function safeId(s) { return String(s).replace(/[\/\.#$\[\]\s]/g, '_'); }
+    function ref(id) { return db.collection(COL).doc(id); }
+
+    // ── estado ⇄ documentos ──
+    function split(st) {
+      var docs = {};
+      var meta = {};
+      Object.keys(st).forEach(function(k){ if (k !== 'years') meta[k] = st[k]; });
+      docs['meta'] = meta;
+      (st.years || []).forEach(function(y) {
+        var yd = {};
+        Object.keys(y).forEach(function(k){ if (k !== 'comisiones') yd[k] = y[k]; });
+        yd.comOrder = (y.comisiones || []).map(function(c){
+          if (c.id === undefined || c.id === null) c.id = 'c' + Date.now() + Math.floor(Math.random() * 1000);
+          return c.id;
+        });
+        docs['y_' + y.id] = yd;
+        (y.comisiones || []).forEach(function(c) {
+          var cd = Object.assign({}, c);
+          cd._yearId = y.id;
+          docs['c_' + y.id + '_' + safeId(c.id)] = cd;
+        });
+      });
+      return clone(docs);
+    }
+    function join(docs) {
+      if (!docs.meta) return null;
+      var yids = Object.keys(docs).filter(function(k){ return k.indexOf('y_') === 0; })
+        .map(function(k){ return docs[k].id !== undefined ? docs[k].id : k.slice(2); })
+        .sort(function(a, b){ return Number(a) - Number(b); });
+      if (!yids.length) return null;
+      var st = clone(docs.meta);
+      st.years = yids.map(function(yid) {
+        var yd = clone(docs['y_' + yid]);
+        var order = yd.comOrder || [];
+        delete yd.comOrder;
+        var used = {};
+        var coms = [];
+        order.forEach(function(cid) {
+          var key = 'c_' + yid + '_' + safeId(cid);
+          if (docs[key]) { var c = clone(docs[key]); delete c._yearId; coms.push(c); used[key] = 1; }
+        });
+        Object.keys(docs).forEach(function(key) {
+          if (key.indexOf('c_') === 0 && !used[key] && String(docs[key]._yearId) === String(yid)) {
+            var c = clone(docs[key]); delete c._yearId; coms.push(c);
+          }
+        });
+        yd.comisiones = coms;
+        return yd;
+      });
+      return st;
+    }
+
+    // ── fusión de 3 vías (b = base común, l = local, r = remoto) ──
+    function idList(a) { return Array.isArray(a) && (a.length === 0 || a.every(function(e){ return isObj(e) && e.id !== undefined; })); }
+    function byId(a) { var m = {}; (a || []).forEach(function(e){ m[String(e.id)] = e; }); return m; }
+    function merge3(b, l, r) {
+      if (canon(l) === canon(b)) return clone(r);
+      if (canon(r) === canon(b) || canon(l) === canon(r)) return clone(l);
+      if (isObj(l) && isObj(r)) {
+        var bb = isObj(b) ? b : {};
+        var out = {}, keys = {};
+        [bb, l, r].forEach(function(o){ Object.keys(o).forEach(function(k){ keys[k] = 1; }); });
+        Object.keys(keys).forEach(function(k) {
+          var inB = k in bb, inL = k in l, inR = k in r;
+          if (inL && inR) out[k] = merge3(inB ? bb[k] : undefined, l[k], r[k]);
+          else if (inL) { if (!inB || canon(l[k]) !== canon(bb[k])) out[k] = clone(l[k]); }
+          else if (inR) { if (!inB || canon(r[k]) !== canon(bb[k])) out[k] = clone(r[k]); }
+        });
+        return out;
+      }
+      if (idList(l) && idList(r) && (b === undefined || idList(b))) {
+        var merged = merge3(byId(b), byId(l), byId(r));
+        var seen = {}, res = [];
+        l.concat(r).forEach(function(e) {
+          var k = String(e.id);
+          if (!seen[k] && merged[k] !== undefined) { seen[k] = 1; res.push(merged[k]); }
+        });
+        return res;
+      }
+      return clone(l); // conflicto real en un mismo valor: gana lo local
+    }
+    function fillMissing(t, s) {
+      Object.keys(s).forEach(function(k) {
+        if (!(k in t)) t[k] = clone(s[k]);
+        else if (isObj(t[k]) && isObj(s[k])) fillMissing(t[k], s[k]);
+      });
+      return t;
+    }
+    // Primera vez en este dispositivo: gana lo remoto, pero se rescata lo que solo existía localmente
+    function recoverDoc(r, l) {
+      var out = clone(r);
+      if (!isObj(l)) return out;
+      ['asistencias', 'notas'].forEach(function(f) {
+        if (isObj(l[f])) out[f] = fillMissing(isObj(out[f]) ? out[f] : {}, l[f]);
+      });
+      if (Array.isArray(l.alumnos) && Array.isArray(out.alumnos)) {
+        var have = {};
+        out.alumnos.forEach(function(a){ if (a && a.id !== undefined) have[String(a.id)] = 1; });
+        l.alumnos.forEach(function(a){ if (a && a.id !== undefined && !have[String(a.id)]) out.alumnos.push(clone(a)); });
+      }
+      return out;
+    }
+
+    // ── diff para enviar solo lo que cambió ──
+    function diffObj(b, c) {
+      var patch = {}, any = false;
+      Object.keys(c).forEach(function(k) {
+        if (!(k in b)) { patch[k] = c[k]; any = true; }
+        else if (canon(b[k]) !== canon(c[k])) {
+          patch[k] = (isObj(b[k]) && isObj(c[k])) ? diffObj(b[k], c[k]) : c[k];
+          any = true;
+        }
+      });
+      Object.keys(b).forEach(function(k) { if (!(k in c)) { patch[k] = FV.delete(); any = true; } });
+      return any ? patch : undefined;
+    }
+
+    // ── variables del motor ──
+    var base = {};          // lo que el servidor tiene (o ya se envió)
+    var acked = {};         // última versión confirmada por el servidor (persistida)
+    try { acked = JSON.parse(localStorage.getItem(LS_ACK) || '{}') || {}; } catch (e) { acked = {}; }
+    var synced = false;     // ya se hizo la primera fusión con el servidor
+    var localDirty = false;
+    var pending = 0, lastErr = null, pushTimer = null, failed = {}, retryTimer = null;
+    var _resFirst; window._firstLoad = new Promise(function(res){ _resFirst = res; });
+    function firstDone() {
+      window._firestoreLoading = false; window._stateReady = true;
+      var hint = document.getElementById('loginHint');
+      if (hint && hint.textContent.indexOf('Cargando') >= 0) hint.textContent = 'Ingresá tu PIN de 4 dígitos';
+      if (_resFirst) { _resFirst(); _resFirst = null; }
+    }
+    function persistAck() {
+      try { localStorage.setItem(LS_ACK, JSON.stringify(acked)); } catch (e) {}
+    }
+
+    function updateStatus() {
+      var k, msg;
+      var online = (typeof navigator === 'undefined') || navigator.onLine !== false;
+      if (!window._fbUser) { k = 'local'; msg = 'Sin sesión — guardado solo en este dispositivo'; }
+      else if (lastErr) { k = 'error'; msg = 'No se pudo sincronizar (' + (lastErr.code || lastErr.message || 'error') + '). Tocá para reintentar'; }
+      else if (!online && (pending > 0 || localDirty || pushTimer)) { k = 'offline'; msg = 'Sin conexión — los cambios se enviarán al reconectar'; }
+      else if (!synced && localDirty) { k = 'offline'; msg = 'Esperando conexión con el servidor — cambios guardados en este dispositivo'; }
+      else if (pending > 0 || localDirty || pushTimer) { k = 'pending'; msg = 'Guardando…'; }
+      else if (!online) { k = 'offline'; msg = 'Sin conexión — mostrando datos guardados'; }
+      else { k = 'ok'; msg = 'Sincronizado'; }
+      if (window.ttdSyncStatus) window.ttdSyncStatus(k, msg);
+    }
+    window.fbSyncStatus = updateStatus;
+
+    function pushNow() {
+      if (pushTimer) { clearTimeout(pushTimer); pushTimer = null; }
+      if (!window._fbUser || !synced || !window.state) { updateStatus(); return; }
+      var cur = split(window.state);
+      var batch = db.batch(), sent = {}, n = 0;
+      Object.keys(cur).forEach(function(id) {
+        var b = base[id];
+        if (b === undefined || failed[id]) { batch.set(ref(id), cur[id], { merge: true }); sent[id] = cur[id]; n++; }
+        else {
+          var p = diffObj(b, cur[id]);
+          if (p) { batch.set(ref(id), p, { merge: true }); sent[id] = cur[id]; n++; }
+        }
+      });
+      Object.keys(base).forEach(function(id) {
+        if (cur[id] === undefined) { batch.delete(ref(id)); sent[id] = null; n++; }
+      });
+      if (!n) { localDirty = false; updateStatus(); return; }
+      Object.keys(sent).forEach(function(id) {
+        if (sent[id] === null) delete base[id]; else base[id] = clone(sent[id]);
+        delete failed[id];
+      });
+      localDirty = false;
+      pending++;
+      updateStatus();
+      batch.commit().then(function() {
+        pending--; lastErr = null; updateStatus();
+      }).catch(function(e) {
+        pending--; lastErr = e;
+        Object.keys(sent).forEach(function(id){ failed[id] = true; });
+        console.error('[TTD] Error al guardar en Firestore:', e && (e.code || e.message));
+        updateStatus();
+        if (window.toast) window.toast('! No se pudo sincronizar: ' + (e && (e.code || e.message)));
+        if (e && e.code !== 'permission-denied' && e.code !== 'unauthenticated') {
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = setTimeout(function(){ lastErr = null; pushNow(); }, 20000);
+        }
+      });
+    }
+    window.fbPush = function() {
+      localDirty = true;
+      if (pushTimer) clearTimeout(pushTimer);
+      pushTimer = setTimeout(pushNow, 400);
+      updateStatus();
+    };
+    window.fbSave = window.fbPush;               // compatibilidad
+    window.fbKick = function() { pushNow(); };   // tras login
+    window.fbRetry = function() { lastErr = null; pushNow(); };
+    window.addEventListener('online', function(){ updateStatus(); });
+    window.addEventListener('offline', function(){ updateStatus(); });
+    document.addEventListener('visibilitychange', function(){ if (document.visibilityState === 'hidden' && pushTimer) pushNow(); });
+    window.addEventListener('pagehide', function(){ if (pushTimer) pushNow(); });
+
+    // ── recibir datos del servidor ──
+    function reconcile(remote, pend, virtual) {
+      var st = window.state;
+      if (!st) return;
+      var cur = split(st), out = {}, ids = {};
+      var remoteEmpty = !Object.keys(remote).length;
+      [cur, acked, remote].forEach(function(o){ Object.keys(o).forEach(function(k){ ids[k] = 1; }); });
+      Object.keys(ids).forEach(function(id) {
+        var l = cur[id], b = acked[id], r = remote[id];
+        if (remoteEmpty) { if (l !== undefined) out[id] = l; return; }   // servidor vacío: nunca borrar lo local
+        if (r === undefined) {
+          if (l === undefined) return;
+          if (b !== undefined && canon(l) === canon(b)) return;          // borrado en otro dispositivo, sin cambios locales
+          out[id] = l; return;                                           // nuevo o editado localmente: se conserva y se envía
+        }
+        if (l === undefined) {
+          if (b !== undefined && canon(r) === canon(b)) return;          // borrado localmente
+          out[id] = r; return;
+        }
+        if (b === undefined) { out[id] = recoverDoc(r, l); return; }     // primera vez: remoto + rescate de lo local
+        out[id] = merge3(b, l, r);
+      });
+      var ns = join(out);
+      if (ns && canon(split(ns)) !== canon(cur)) {
+        if (window.ttdApplyState) window.ttdApplyState(ns);
+      }
+      if (virtual) { base = {}; }
+      else {
+        base = clone(remote);
+        Object.keys(remote).forEach(function(id){ if (!pend[id]) acked[id] = clone(remote[id]); });
+        Object.keys(acked).forEach(function(id){ if (remote[id] === undefined && !pend[id] && !remoteEmpty) delete acked[id]; });
+        persistAck();
+      }
+      synced = true;
+    }
+
     window._firestoreLoading = true;
     window._stateReady = false;
-    db.collection('ttd').doc('state').get().then(function(snap) {
-      window._firestoreLoading = false;
-      window._stateReady = true;
-      // Update PIN hint to confirm data is ready
-      var hint = document.getElementById('loginHint');
-      if (hint && hint.textContent.includes('Cargando')) hint.textContent = 'Ingresá tu PIN de 4 dígitos';
-      if (snap.exists) {
-        var remote = snap.data();
-        if (remote && typeof remote === 'object') {
-          Object.assign(state, remote);
-          window.state = state;
-          localStorage.setItem('ttd_v1', JSON.stringify(state));
-        }
+    try {
+      if (!localStorage.getItem('ttd_v1_pre_v2') && localStorage.getItem('ttd_v1')) {
+        localStorage.setItem('ttd_v1_pre_v2', localStorage.getItem('ttd_v1'));
       }
-    }).catch(function(){
-      window._firestoreLoading = false;
-      window._stateReady = true; // use localStorage fallback
-    });
+    } catch (e) {}
+
+    function startListener() {
+      db.collection(COL).onSnapshot({ includeMetadataChanges: true }, function(snap) {
+        var docs = {}, pend = {}, legacy = null;
+        snap.forEach(function(d) {
+          if (d.id === 'state') { legacy = d.data(); return; }
+          docs[d.id] = d.data();
+          if (d.metadata.hasPendingWrites) pend[d.id] = 1;
+        });
+        if (snap.metadata.fromCache && snap.empty && !synced) return; // caché vacía: esperar al servidor
+        var virtual = false;
+        if (!docs.meta && legacy && legacy.years) {                      // datos viejos: se migran al formato nuevo
+          docs = split(legacy); pend = {}; virtual = true;
+        }
+        try { reconcile(docs, pend, virtual); }
+        catch (e) { console.error('[TTD] Error al fusionar datos:', e); }
+        firstDone();
+        if (window._fbUser && (virtual || localDirty || !lastErr)) pushNow(); else updateStatus();
+      }, function(err) {
+        console.error('[TTD] Error al leer Firestore:', err && (err.code || err.message));
+        lastErr = (window._fbUser ? err : null);
+        firstDone();
+        updateStatus();
+      });
+      setTimeout(firstDone, 8000);
+    }
+    var _persist;
+    try { _persist = db.enablePersistence({ synchronizeTabs: true }); } catch (e) { _persist = Promise.resolve(); }
+    Promise.resolve(_persist).catch(function(e){ console.warn('[TTD] Sin persistencia offline:', e && e.code); }).then(startListener);
 
     // Monitor auth state
     auth.onAuthStateChanged(function(user) {
       if (user) {
         window._fbUser = user;
+        updateStatus();
         if (!window._appUnlocked && !window._loggedOut) {
-          // Load Firestore state before unlocking
-          db.collection('ttd').doc('state').get().then(function(snap) {
-            if (snap.exists) {
-              var remote = snap.data();
-              if (remote && typeof remote === 'object') {
-                Object.assign(state, remote);
-                window.state = state;
-                localStorage.setItem('ttd_v1', JSON.stringify(state));
-              }
-            }
-            // Ensure all alumnos have PINs, save if any were added
+          // Esperar la primera carga de datos antes de abrir la app
+          window._firstLoad.then(function() {
             var needsSave = false;
             (state.years||[]).forEach(function(y){
               (y.comisiones||[]).forEach(function(c){
@@ -1192,11 +1450,8 @@ select.input-field { cursor: pointer; }
                 });
               });
             });
-            if (needsSave) {
-              localStorage.setItem('ttd_v1', JSON.stringify(state));
-              window.fbSave(JSON.parse(JSON.stringify(state)));
-            }
-            // Load user profile for role-based access
+            if (needsSave) save();
+            window.fbKick();
             window.fbLoadUserProfile(user.uid).then(function(profile) {
               window._userProfile = profile;
               unlockApp();
@@ -1204,14 +1459,14 @@ select.input-field { cursor: pointer; }
               window._userProfile = null;
               unlockApp();
             });
-          }).catch(function() {
-            window._userProfile = null;
-            unlockApp();
           });
+        } else {
+          window.fbKick();
         }
       } else {
         window._fbUser = null;
         window._appUnlocked = false;
+        updateStatus();
         if (typeof showLoginScreen === 'function') showLoginScreen();
       }
     });
@@ -1221,27 +1476,16 @@ select.input-field { cursor: pointer; }
       try {
         var cred = await auth.signInWithEmailAndPassword(email, pass);
         window._fbUser = cred.user;
-        // Sync Firestore state after login
+        // Esperar la primera fusión de datos con el servidor (sin pisar nada)
+        try { await window._firstLoad; } catch(e) {}
         try {
-          var snap = await db.collection('ttd').doc('state').get();
-          if (snap.exists) {
-            var remote = snap.data();
-            if (remote && typeof remote === 'object') {
-              Object.assign(state, remote);
-              window.state = state;
-            }
-          }
-          // Ensure all alumnos have PINs
-          var _needsSave = false;
           (state.years||[]).forEach(function(y){
             (y.comisiones||[]).forEach(function(c){
-              (c.alumnos||[]).forEach(function(a){ if(!a.pin){ a.pin=genPin(); _needsSave=true; } });
+              (c.alumnos||[]).forEach(function(a){ if(!a.pin){ a.pin=genPin(); } });
             });
           });
-          if (_needsSave) {
-            localStorage.setItem('ttd_v1', JSON.stringify(state));
-            window.fbSave(JSON.parse(JSON.stringify(state)));
-          }
+          save();
+          window.fbKick();
         } catch(e) {}
         // Load user profile
         try {
@@ -1322,11 +1566,6 @@ select.input-field { cursor: pointer; }
         snap.forEach(function(doc) { profiles[doc.id] = doc.data(); });
         return profiles;
       } catch(e) { return {}; }
-    };
-
-    window.fbSave = function(data) {
-      if (!window._fbUser) return;
-      db.collection('ttd').doc('state').set(data).catch(function(){});
     };
 
     window.fbLogout = function() {
@@ -1510,7 +1749,7 @@ select.input-field { cursor: pointer; }
 <div class="view" id="view-config"><div class="section-title">Configuración</div>
   <div id="adminPanel" style="margin-bottom:16px"></div>
   <div id="fbUserInfo" style="font-family:'DM Mono',monospace;font-size:11px;color:var(--text3);margin-bottom:6px;display:flex;justify-content:space-between;align-items:center"><span id="fbUserEmail"></span><button onclick="fbLogoutAndReset()" style="background:none;border:none;font-family:'DM Mono',monospace;font-size:11px;color:var(--ausente);cursor:pointer;padding:0">Cerrar sesión</button></div>
-  <div style="margin-bottom:16px"><button onclick="cambiarContrasena()" style="background:none;border:none;font-family:'DM Mono',monospace;font-size:11px;color:var(--ttd);cursor:pointer;padding:0;text-decoration:underline">Cambiar contraseña por email</button></div><div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin-bottom:12px"><div style="font-weight:600;margin-bottom:12px;font-family:'Bebas Neue',sans-serif"> Regularidad</div><label style="font-size:12px;color:var(--text3);display:block;margin-bottom:6px">Total de clases del cuatrimestre</label><input class="input-field" id="totalClases" type="number" min="1" max="60" placeholder="Ej: 32" style="margin-bottom:0"/><button class="btn-primary" style="margin-top:10px" onclick="saveTotalClases()">Guardar</button></div><div style="background:rgba(255,77,106,.07);border:1px solid rgba(255,77,106,.2);border-radius:var(--radius);padding:16px"><div style="font-weight:600;margin-bottom:8px;font-family:'Bebas Neue',sans-serif;color:var(--ausente)"> Papelera de alumnos</div><div style="font-size:13px;color:var(--text2);margin-bottom:10px">Alumnos eliminados guardados como respaldo</div><div id="papeleraList"></div></div>
+  <div style="margin-bottom:16px"><button onclick="cambiarContrasena()" style="background:none;border:none;font-family:'DM Mono',monospace;font-size:11px;color:var(--ttd);cursor:pointer;padding:0;text-decoration:underline">Cambiar contraseña por email</button></div><div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin-bottom:12px"><div style="font-weight:600;margin-bottom:12px;font-family:'Bebas Neue',sans-serif"> Regularidad</div><label style="font-size:12px;color:var(--text3);display:block;margin-bottom:6px">Total de clases del cuatrimestre</label><input class="input-field" id="totalClases" type="number" min="1" max="60" placeholder="Ej: 32" style="margin-bottom:0"/><button class="btn-primary" style="margin-top:10px" onclick="saveTotalClases()">Guardar</button></div><div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin-bottom:12px"><div style="font-weight:600;margin-bottom:8px;font-family:'Bebas Neue',sans-serif"> Respaldo de datos</div><div style="font-size:12px;color:var(--text3);margin-bottom:12px;line-height:1.6">Descargá una copia de todo (alumnos, asistencias, notas) y guardala en tu Drive. Si alguna vez falta algo, podés recuperarlo desde un respaldo: solo se agrega lo que falta, no se pisa nada.</div><button class="btn-primary" onclick="exportBackup()" style="margin-bottom:8px">Descargar respaldo completo (.json)</button><br><button onclick="exportAsistenciaCSV()" style="padding:9px 14px;background:var(--surface2,var(--surface));color:var(--text);border:1px solid var(--border);border-radius:var(--radius-sm);font-family:'DM Mono',monospace;font-size:11px;cursor:pointer;margin:0 6px 6px 0">Asistencia (CSV)</button><button onclick="exportNotasCSV()" style="padding:9px 14px;background:var(--surface2,var(--surface));color:var(--text);border:1px solid var(--border);border-radius:var(--radius-sm);font-family:'DM Mono',monospace;font-size:11px;cursor:pointer;margin:0 6px 6px 0">Notas (CSV)</button><label style="padding:9px 14px;background:var(--surface2,var(--surface));color:var(--text);border:1px solid var(--border);border-radius:var(--radius-sm);font-family:'DM Mono',monospace;font-size:11px;cursor:pointer;margin:0 6px 6px 0;display:inline-block">Recuperar desde respaldo<input type="file" accept=".json,application/json" onchange="importBackup(this)" style="display:none"></label><div id="backupInfo" style="font-size:11px;color:var(--text3);margin-top:6px;font-family:'DM Mono',monospace"></div></div><div style="background:rgba(255,77,106,.07);border:1px solid rgba(255,77,106,.2);border-radius:var(--radius);padding:16px"><div style="font-weight:600;margin-bottom:8px;font-family:'Bebas Neue',sans-serif;color:var(--ausente)"> Papelera de alumnos</div><div style="font-size:13px;color:var(--text2);margin-bottom:10px">Alumnos eliminados guardados como respaldo</div><div id="papeleraList"></div></div>
 </div>
 <!-- ═══════════ VIEW: AÑO COMPLETO ═══════════ -->
 <div class="view" id="view-year-completo">
@@ -1676,6 +1915,12 @@ let navStack = [];
 let parsedAlumnos = [], excelHeaders = [], excelRows = [], currentImportTab = 'manual';
 let obsAlumnoId = null, estadoAlumnoId = null, currentEventoType = null;
 
+function hoyLocal(d) {
+  // Fecha local (YYYY-MM-DD) — NO usar toISOString(): devuelve la fecha UTC y después de las 21 hs ya es "mañana"
+  d = d || new Date();
+  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+}
+
 function save() {
   // Ensure all alumnos have PINs before saving
   (state.years||[]).forEach(function(y) {
@@ -1685,21 +1930,119 @@ function save() {
     (y.pool||[]).forEach(function(a) { if (!a.pin) a.pin = genPin(); });
   });
   window.state = state;
-  localStorage.setItem('ttd_v1', JSON.stringify(state));
-  if (window.fbConfigured && window.fbSave && window._fbUser) {
-    var dot = document.getElementById('syncDot');
-    if (dot) { dot.style.background = '#FF5C00'; dot.title = 'Guardando...'; }
-    var snap = JSON.parse(JSON.stringify(state));
-    window.fbSave(snap);
-    // fbSave is fire-and-forget; use a small delay to confirm
-    setTimeout(function() {
-      var dot2 = document.getElementById('syncDot');
-      if (dot2) { dot2.style.background = '#4caf50'; dot2.title = 'Sincronizado'; }
-    }, 1500);
-  } else if (!window._fbUser) {
-    var dot3 = document.getElementById('syncDot');
-    if (dot3) { dot3.style.background = '#999'; dot3.title = 'Sin conexión — guardado local'; }
+  var json = null;
+  try {
+    json = JSON.stringify(state);
+    localStorage.setItem('ttd_v1', json);
+    ttdDailyBackup(json);
+  } catch (e) {
+    console.warn('[TTD] No se pudo guardar copia local:', e && e.name);
   }
+  if (window.fbConfigured && window.fbPush) {
+    window.fbPush();   // envía solo lo que cambió; el indicador refleja la confirmación real
+  } else {
+    if (window.ttdSyncStatus) window.ttdSyncStatus('local', 'Sin conexión — guardado local');
+  }
+}
+
+// Copia de seguridad local: una por día, se conservan las últimas 5
+function ttdDailyBackup(json) {
+  try {
+    var key = 'ttd_bk_' + hoyLocal();
+    if (localStorage.getItem(key)) return;
+    localStorage.setItem(key, json);
+    var keys = [];
+    for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k && k.indexOf('ttd_bk_') === 0) keys.push(k); }
+    keys.sort();
+    while (keys.length > 5) localStorage.removeItem(keys.shift());
+  } catch (e) {
+    try { // sin espacio: liberar copias viejas
+      for (var j = localStorage.length - 1; j >= 0; j--) { var kk = localStorage.key(j); if (kk && kk.indexOf('ttd_bk_') === 0) localStorage.removeItem(kk); }
+    } catch (e2) {}
+  }
+}
+
+// Indicador de sincronización (punto junto al título)
+window.ttdSyncStatus = function(kind, msg) {
+  var dot = document.getElementById('syncDot');
+  if (!dot) return;
+  var colors = { ok:'#4caf50', pending:'#FF5C00', offline:'#e6a700', error:'#e53935', local:'#999' };
+  dot.style.background = colors[kind] || '#999';
+  dot.title = msg;
+  dot.setAttribute('data-kind', kind);
+  dot.setAttribute('data-msg', msg);
+  if (!dot._ttdInit) {
+    dot._ttdInit = true;
+    dot.style.cursor = 'pointer';
+    dot.style.boxSizing = 'content-box';
+    dot.style.border = '8px solid transparent';
+    dot.style.backgroundClip = 'padding-box';
+    dot.style.margin = '-8px -6px -8px -6px';
+    dot.addEventListener('click', function() {
+      var k = dot.getAttribute('data-kind');
+      toast((k==='ok'?'✓ ':k==='error'?'! ':'') + dot.getAttribute('data-msg'));
+      if (k === 'error' && window.fbRetry) window.fbRetry();
+    });
+  }
+};
+
+// Aplica datos recibidos del servidor SIN reemplazar los objetos (así currentYear/currentComision siguen válidos)
+function _ttdSyncVal(t, s) {
+  if (Array.isArray(s)) {
+    if (!Array.isArray(t)) return s;
+    var idA = s.length && s.every(function(e){ return e && typeof e === 'object' && !Array.isArray(e) && e.id !== undefined; });
+    if (idA) {
+      var m = {};
+      t.forEach(function(e){ if (e && typeof e === 'object' && e.id !== undefined) m[String(e.id)] = e; });
+      var res = s.map(function(e){ return m[String(e.id)] ? _ttdSyncVal(m[String(e.id)], e) : e; });
+      t.length = 0; res.forEach(function(x){ t.push(x); });
+      return t;
+    }
+    t.length = 0; s.forEach(function(x){ t.push(x); });
+    return t;
+  }
+  if (s && typeof s === 'object') {
+    if (t && typeof t === 'object' && !Array.isArray(t)) {
+      Object.keys(t).forEach(function(k){ if (!(k in s)) delete t[k]; });
+      Object.keys(s).forEach(function(k){ t[k] = _ttdSyncVal(t[k], s[k]); });
+      return t;
+    }
+    return s;
+  }
+  return s;
+}
+window.ttdApplyState = function(ns) {
+  _ttdSyncVal(state, ns);
+  window.state = state;
+  if (!state.papelera) state.papelera = [];
+  if (!state.transversal) state.transversal = { grupos: [], asistencias: {} };
+  if (!state.totalClases) state.totalClases = 32;
+  (state.years||[]).forEach(function(y){
+    if (!y.programa) y.programa = [];
+    if (!y.pool) y.pool = [];
+    if (!y.eventos) y.eventos = [];
+    (y.comisiones||[]).forEach(function(c){ if (!c.notas) c.notas = {}; if (!c.asistencias) c.asistencias = {}; });
+  });
+  try { localStorage.setItem('ttd_v1', JSON.stringify(state)); } catch (e) {}
+  ttdRefreshView();
+};
+function ttdRefreshView() {
+  try {
+    if (!window._appUnlocked) return;
+    var ae = document.activeElement;
+    if (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return;      // no interrumpir si está escribiendo
+    if (document.querySelector('.modal-overlay.open,.modal-backdrop.open')) return;
+    if (currentYear) currentYear = (state.years||[]).find(function(y){ return y === currentYear || y.id === currentYear.id; }) || currentYear;
+    if (currentComision && currentYear) {
+      var found = (currentYear.comisiones||[]).find(function(c){ return c === currentComision || c.id === currentComision.id; });
+      if (found) currentComision = found;
+      else { currentComision = null; navStack = ['view-years','view-comisiones']; renderComisiones(); showViewDirect('view-comisiones'); updateHeader(); return; }
+    }
+    var top = navStack[navStack.length-1];
+    if (!top || top === 'view-years') renderYears();
+    else if (top === 'view-comisiones') renderComisiones();
+    else if (top === 'view-comision' && currentComision) switchTab(currentTab);
+  } catch (e) { console.warn('[TTD] refresh:', e); }
 }
 function genPin() {
   // 4-digit PIN, avoid 0000
@@ -1815,7 +2158,7 @@ function updateHeader() {
 // YEARS
 // ══════════════════════════════════════════════════════════
 function getProximaClase(year) {
-  const today = new Date().toISOString().split('T')[0];
+  const today = hoyLocal();
   let nearest = null;
   (year.comisiones||[]).forEach(c => {
     (c.eventos||[]).filter(e => e.tipo==='clase' && e.fecha>=today)
@@ -2043,7 +2386,7 @@ function confirmAddComision() {
 function openComision(c) {
   currentComision = c;
   navStack = ['view-years','view-comisiones','view-comision'];
-  document.getElementById('dateInput').value = new Date().toISOString().split('T')[0]; setTimeout(updateDateDisplay, 10);
+  document.getElementById('dateInput').value = hoyLocal(); setTimeout(updateDateDisplay, 10);
   document.getElementById('comisionPill').textContent = currentYear.label + ' · ' + c.name;
   if (!c.grupos) c.grupos = [];
   if (!c.eventos) c.eventos = [];
@@ -3101,7 +3444,7 @@ function renderTransversal() {
   const cont = document.getElementById('transversalBody');
   if (!cont) return;
 
-  const fechaActual = tx.fechaActual || new Date().toISOString().split('T')[0];
+  const fechaActual = tx.fechaActual || hoyLocal();
   const asistHoy = tx.asistencias[fechaActual] || {};
   const grupos = tx.grupos || [];
   const nClases = Object.keys(tx.asistencias||{}).length;
@@ -3633,7 +3976,7 @@ function selectCalDay(fecha){
 function showAddEvento(tipo){
   currentEventoType=tipo;
   document.getElementById('eventoModalTitle').textContent=`${tipo==='clase'?'Nueva clase':tipo==='invitado'?'Docente/invitado':tipo==='feriado'?'Feriado':'Nueva entrega'}`;
-  document.getElementById('eventoFecha').value=new Date().toISOString().split('T')[0];
+  document.getElementById('eventoFecha').value=hoyLocal();
   document.getElementById('eventoTitulo').value='';document.getElementById('eventoDesc').value='';
   document.getElementById('modalEvento').classList.add('open');
 }
@@ -3844,7 +4187,132 @@ function renderConfig(){
   var tcEl = document.getElementById('totalClases');
   if (tcEl) tcEl.value = state.totalClases||32;
   renderPapelera();
+  updateBackupInfo();
 }
+
+// ══════════════════════════════════════════════════════════
+// RESPALDO / EXPORTACIÓN
+// ══════════════════════════════════════════════════════════
+function ttdDownload(name, text, mime) {
+  var blob = new Blob([text], {type: mime});
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click();
+  setTimeout(function(){ URL.revokeObjectURL(url); a.remove(); }, 1500);
+}
+function exportBackup() {
+  var data = { ttd_backup: true, fecha: new Date().toISOString(), version: state.version, state: state };
+  ttdDownload('TTD-respaldo-' + hoyLocal() + '.json', JSON.stringify(data), 'application/json');
+  try { localStorage.setItem('ttd_last_backup', hoyLocal()); } catch(e) {}
+  updateBackupInfo();
+  toast('Respaldo descargado');
+}
+function updateBackupInfo() {
+  var el = document.getElementById('backupInfo');
+  if (!el) return;
+  var last = ''; try { last = localStorage.getItem('ttd_last_backup') || ''; } catch(e) {}
+  el.textContent = last ? 'Último respaldo descargado: ' + last : 'Todavía no descargaste ningún respaldo.';
+}
+function csvCell(v) {
+  v = (v === undefined || v === null) ? '' : String(v);
+  return /[";\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+}
+function csvDownload(name, rows) {
+  ttdDownload(name, '﻿' + rows.map(function(r){ return r.map(csvCell).join(';'); }).join('\r\n'), 'text/csv;charset=utf-8');
+}
+function exportAsistenciaCSV() {
+  var rows = [['Año','Comisión','Legajo','Apellido','Nombre','Fecha','Estado','Corrigió']];
+  (state.years||[]).forEach(function(y) {
+    (y.comisiones||[]).forEach(function(c) {
+      if (c._esMadre) return;
+      var al = {}; (c.alumnos||[]).forEach(function(a){ al[a.id] = a; });
+      Object.keys(c.asistencias||{}).sort().forEach(function(f) {
+        var reg = c.asistencias[f] || {};
+        Object.keys(reg).forEach(function(k) {
+          if (/_corr$/.test(k)) return;
+          var a = al[k] || {};
+          rows.push([y.label, c.name, a.legajo||'', a.apellido||'', a.nombre||(a.id?'':'(alumno eliminado)'), f, reg[k], reg[k+'_corr'] ? 'Sí' : '']);
+        });
+      });
+    });
+  });
+  csvDownload('TTD-asistencia-' + hoyLocal() + '.csv', rows);
+  toast('Asistencia exportada (' + (rows.length-1) + ' registros)');
+}
+function exportNotasCSV() {
+  var rows = [['Año','Comisión','Legajo','Apellido','Nombre','Trabajo','Nota','Sistema']];
+  (state.years||[]).forEach(function(y) {
+    var tn = {}; (y.trabajos||[]).forEach(function(t){ tn[t.id] = t.nombre; });
+    (y.comisiones||[]).forEach(function(c) {
+      if (c._esMadre) return;
+      var al = {}; (c.alumnos||[]).forEach(function(a){ al[a.id] = a; });
+      Object.keys(c.notas||{}).forEach(function(aid) {
+        var a = al[aid]; if (!a) return;
+        var n = c.notas[aid] || {};
+        Object.keys(n).forEach(function(tid) {
+          var v = n[tid]; if (v === null || v === undefined) return;
+          var val = (typeof v === 'object') ? v.valor : v;
+          if (val === '' || val === undefined || val === null) return;
+          rows.push([y.label, c.name, a.legajo||'', a.apellido||'', a.nombre||'', tn[tid]||tid, val, (typeof v === 'object' && v.sistema) || '']);
+        });
+      });
+    });
+  });
+  csvDownload('TTD-notas-' + hoyLocal() + '.csv', rows);
+  toast('Notas exportadas (' + (rows.length-1) + ' registros)');
+}
+function _countLeaves(x) {
+  if (x && typeof x === 'object') return Object.keys(x).reduce(function(n,k){ return n + _countLeaves(x[k]); }, 0) || 1;
+  return 1;
+}
+// Agrega al estado actual SOLO lo que falta en el respaldo (no pisa nada)
+function recoverIntoState(src) {
+  var added = 0;
+  function isO(x){ return x && typeof x === 'object' && !Array.isArray(x); }
+  function fill(t, s) {
+    Object.keys(s).forEach(function(k) {
+      if (!(k in t)) { t[k] = JSON.parse(JSON.stringify(s[k])); added += _countLeaves(s[k]); }
+      else if (isO(t[k]) && isO(s[k])) fill(t[k], s[k]);
+    });
+  }
+  (src.years||[]).forEach(function(sy) {
+    var ty = (state.years||[]).find(function(y){ return String(y.id) === String(sy.id); });
+    if (!ty) return;
+    (sy.comisiones||[]).forEach(function(sc) {
+      var tc = (ty.comisiones||[]).find(function(c){ return c.id === sc.id; });
+      if (!tc) { ty.comisiones.push(JSON.parse(JSON.stringify(sc))); added += _countLeaves(sc); return; }
+      ['asistencias','notas'].forEach(function(f) {
+        if (isO(sc[f])) { if (!isO(tc[f])) tc[f] = {}; fill(tc[f], sc[f]); }
+      });
+      if (!tc.alumnos) tc.alumnos = [];
+      (sc.alumnos||[]).forEach(function(a) {
+        if (!tc.alumnos.some(function(x){ return x.id === a.id; })) { tc.alumnos.push(JSON.parse(JSON.stringify(a))); added++; }
+      });
+    });
+  });
+  return added;
+}
+function importBackup(input) {
+  var f = input.files && input.files[0];
+  if (!f) return;
+  var rd = new FileReader();
+  rd.onload = function() {
+    try {
+      var obj = JSON.parse(rd.result);
+      var src = obj.state || obj;
+      if (!src || !Array.isArray(src.years)) { toast('! El archivo no es un respaldo válido'); return; }
+      if (!confirm('Se van a agregar al sistema los datos del respaldo que hoy faltan (alumnos, asistencias y notas). No se borra ni se pisa nada de lo actual. ¿Continuar?')) return;
+      var n = recoverIntoState(src);
+      save();
+      toast(n ? ('Recuperados ' + n + ' datos del respaldo') : 'No faltaba nada: todo ya estaba cargado');
+      if (currentYear) renderYears();
+    } catch (e) { toast('! No se pudo leer el archivo'); }
+    input.value = '';
+  };
+  rd.readAsText(f);
+}
+
 function saveConfig(){
   const sys=document.querySelector('input[name="notaSys"]:checked')?.value||'ambos';
   state.notaSistema=sys;save();toast(' Configuración guardada');
